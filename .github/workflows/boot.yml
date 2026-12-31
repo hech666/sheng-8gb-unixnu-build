@@ -1,0 +1,215 @@
+name: Sheng CN boot components (8GB, 64 GiB)
+"on":
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: "Public age recipient only (age1...). Never enter a private key."
+        required: true
+        type: string
+      original_last_lba:
+        required: true
+        description: "Original userdata last LBA from the verified GPT (4096-byte sectors)"
+        type: string
+      unixnu_first_lba:
+        required: true
+        description: "Planned unixnu first LBA from the same 64 GiB plan"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      WORK_DIR: UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check encryption recipient
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]]
+          brew install age
+          printf test | age -r "$RECIPIENT" > /dev/null
+      - name: Check out DualBooter image tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: a41bf057318caa764bdf21229bc4e3ac4f79574f
+          path: dual
+          persist-credentials: false
+      - name: Check out sheng v1.1.2 and its root policies
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: d08f67e108e3a123ad42b42c308fbc417da20951
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - name: Check out pinned UniXNU image builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Validate tablet layout and select the independent partition
+        env:
+          LAST_LBA: ${{ inputs.original_last_lba }}
+          START_LBA: ${{ inputs.unixnu_first_lba }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, re, tomllib, subprocess
+          from pathlib import Path
+          b = Path("device/board.toml")
+          original = b.read_text()
+          g = tomllib.loads(original)["userdata"]
+          last, first = int(os.environ["LAST_LBA"]), int(os.environ["START_LBA"])
+          if (g["first_lba"], g["last_lba"], g["lba_bytes"]) != (3094592, 64007162, 4096):
+              raise SystemExit("Unexpected upstream geometry")
+          if not 105 * 262144 < last + 1 - 3094592 < 110 * 262144:
+              raise SystemExit("Not the expected sheng 128 GB layout")
+          if first != (last + 1) // 256 * 256 - 64 * 262144:
+              raise SystemExit("The plan and original GPT do not agree")
+          updated, n = re.subn(r'(?m)^"last_lba" = 64007162$', '"last_lba" = '+str(last), original)
+          if n != 1:
+              raise SystemExit("Unexpected board.toml")
+          b.write_text(updated)
+          subprocess.run(["python3","dual/tools/patch_unixnu_sheng.py","device","--partition-gib","64","--data-gib","44","--report","geometry.json"],check=True)
+          r = json.loads(Path("geometry.json").read_text())
+          if r["unixnu_first_lba"] != first or r["unixnu_last_lba"] != first + 16777215:
+              raise SystemExit("Wrong boot geometry")
+          if 'static const char wanted[] = "unixnu";' not in Path("device/drivers/ShengUfs/RootLayout.h").read_text():
+              raise SystemExit("Incorrect UFS target")
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
+          path: NativeMetal
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          persist-credentials: false
+      - name: select Xcode
+        run: |
+          XCODE_DEV=""
+          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+          else
+            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
+              XCODE_DEV="$LATEST_26/Contents/Developer"
+            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
+            fi
+          fi
+          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
+          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+          LLVM_PREFIX=$(brew --prefix llvm)
+          LLD_PREFIX=$(brew --prefix lld)
+          BISON_PREFIX=$(brew --prefix bison)
+          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          {
+            echo "$HOME/.cargo/bin"
+            echo "$BISON_PREFIX/bin"
+          } >> "$GITHUB_PATH"
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLCHAIN_DIR"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
+          RUST_CHANNEL="stable"
+          if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+            PARSED=$(python3 - <<'PY'
+          import tomllib
+          from pathlib import Path
+          tc = tomllib.loads(Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain', {})
+          print(tc.get('channel', 'stable'))
+          PY
+            )
+            [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+          fi
+          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          rustup default "$RUST_CHANNEL"
+
+          # Fail fast, naming the tool, before building.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw unifdef zstd; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+
+
+      - name: Build the selector and fresh macOS boot image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_DATA_GIB: "44"
+        run: |
+          set -euo pipefail
+          LLVM_BIN="$(brew --prefix llvm)/bin"
+          make -C dual selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
+          mkdir -p components
+          cp dual/firmware/selector/build/selector.bin geometry.json components/
+          export UNIXNU_LAB_PASSWORD="$(openssl rand -hex 12)"
+          export UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 4)"
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          echo "::add-mask::$UNIXNU_UNIQUE_CHIP_ID"
+          printf '%s\n' "$UNIXNU_LAB_PASSWORD" > components/initial-password.txt
+          printf '%s\n' "$UNIXNU_UNIQUE_CHIP_ID" > components/installation-id.txt
+          (cd device && scripts/package.sh --os macos --page-size 16k --ram 8gb --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data) > "$RUNNER_TEMP/package.log" 2>&1 || { echo "Package failed. Build log withheld to protect installation data."; exit 1; }
+          cp "$WORK_DIR/runtime/data.dbr" "$WORK_DIR/runtime/inputs.json" components/
+          if [ -f "$WORK_DIR/boot/boot-8gb.img" ]; then
+            cp "$WORK_DIR/boot/boot-8gb.img" components/
+          else
+            cp "$WORK_DIR/boot/boot.img" components/boot-8gb.img
+          fi
+          (cd components && shasum -a 256 ./* > ../SHA256SUMS)
+          mv SHA256SUMS components/
+
+      - name: Encrypt for local use
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          export COPYFILE_DISABLE=1
+          tar -C components -cf - . | age -r "$RECIPIENT" -o sheng-boot.tar.age
+          shasum -a 256 sheng-boot.tar.age
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sheng-boot-encrypted
+          path: sheng-boot.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
