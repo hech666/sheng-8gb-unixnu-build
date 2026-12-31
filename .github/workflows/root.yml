@@ -1,0 +1,171 @@
+name: Build sheng macOS 27.3 root (64 GiB)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      recipient:
+        description: "Public age recipient only (age1...). Never enter a private key."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  root:
+    if: github.event.repository.visibility == 'public' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      UNIXNU_IPSW_JOBS: "8"
+      PYTHONUNBUFFERED: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check encryption recipient
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          [[ "$RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]]
+          brew install age
+          printf test | age -r "$RECIPIENT" > /dev/null
+      - name: Check out DualBooter image tool
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: a41bf057318caa764bdf21229bc4e3ac4f79574f
+          path: dual
+          persist-credentials: false
+      - name: Check out sheng v1.1.2 and its root policies
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: d08f67e108e3a123ad42b42c308fbc417da20951
+          path: device
+          persist-credentials: false
+      - name: Check out pinned UniXNU image builder
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Check the official restore image and tools
+        run: |
+          set -euo pipefail
+          df -h .
+          brew install blacktop/tap/ipsw
+          for tool in hdiutil aea ipsw git; do
+            command -v "$tool"
+          done
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess, tomllib
+          pins = tomllib.loads(Path("device/configs/companion-pins.toml").read_text())
+          core = subprocess.check_output(["git", "-C", "UniXNU", "rev-parse", "HEAD"], text=True).strip()
+          if pins["companion"]["unixnu"]["commit"] != core:
+              raise SystemExit("Core revision and device pins differ")
+          profile = Path("UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml")
+          ipsw = tomllib.loads(profile.read_text())["ipsw"]
+          expected = "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          if ipsw["url"] != expected or ipsw["build"] != "26C5035r":
+              raise SystemExit("Unexpected macOS restore profile")
+          print(ipsw["url"])
+          PY
+          python3 UniXNU/unixnu build userdata -D "$PWD/device" --os macos-27 --dry-run
+      - name: Make a 64 GiB Android sparse image for unixnu
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+          # The core's generic report prints an Android userdata command which does
+          # not apply to dual boot. This job never runs a device command.
+          python3 dual/tools/make_unixnu_root.py \
+            --unixnu "$PWD/UniXNU" --device "$PWD/device" --os macos-27 \
+            --partition-gib 64 --output "$PWD/artifact/unixnu-root.img" 2>&1 \
+            | sed '/fastboot flash userdata/d'
+      - name: Verify sparse extent, root header, root volume hashes and policy tables
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, struct, tomllib
+
+          def require(ok, reason):
+              if not ok:
+                  raise SystemExit(reason)
+
+          out = Path("artifact")
+          image = out / "unixnu-root.img"
+          profile = Path("UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml")
+          pins = tomllib.loads(profile.read_text())["root"]
+          report_file, = Path("UniXNU/out/sheng/macos-27.3-26C5035r").glob("*/userdata/userdata-root.json")
+          report = json.loads(report_file.read_text())
+          windows = {row["name"]: row["sha256"] for row in report["windows"]}
+          tables = {row["name"]: row["sha256"] for row in report["objects"]}
+          require(set(windows) == {"OS", "SystemOS", "App"}, "Missing root window")
+          require(set(tables) == {n+".vroot" for n in windows}, "Missing verification table")
+          for name, digest in windows.items():
+              require(digest == pins[name.lower()+"_image_sha256"], "Unexpected image for " + name)
+              policy = Path("device/scripts/policies") / profile.parent.name / name / "manifest.header.bin"
+              require(policy.read_bytes()[88:120].hex() == tables[name+".vroot"], "Wrong table for " + name)
+          with image.open("rb") as f:
+              magic, major, minor, fh, ch, bs, count, chunks, crc = struct.unpack("<IHHHHIIII", f.read(28))
+              require((magic, major, minor, fh, ch, bs) == (0xed26ff3a, 1, 0, 28, 12, 4096), "Bad sparse header")
+              require(bs*count == 64 << 30, "Wrong partition size")
+              total = 0
+              raw_hash = hashlib.sha256()
+              root_size = report["image_bytes"]
+              require(0 < root_size < 19 << 30, "Insufficient room for Data and logs")
+              for index in range(chunks):
+                  kind, _, blocks, size = struct.unpack("<HHII", f.read(12))
+                  length = blocks * bs
+                  require(blocks > 0 and total+length <= bs*count, "Invalid extent")
+                  useful = min(length, max(0, root_size-total))
+                  if kind == 0xcac1:
+                      require(size == 12+length and length <= 16 << 20 and length == useful, "Bad raw extent")
+                      part = f.read(length)
+                      require(len(part) == length, "Short read")
+                      if index == 0:
+                          require(part[:8] == b"SHNGROOT", "Invalid root image")
+                          require(hashlib.sha256(part[:4096]).hexdigest() == report["manifest_sha256"], "Wrong manifest")
+                      raw_hash.update(part)
+                  else:
+                      require(index > 0 and kind == 0xcac2 and size == 16 and f.read(4) == bytes(4), "Bad zero extent")
+                      while useful:
+                          n = min(useful, 1 << 20)
+                          raw_hash.update(bytes(n))
+                          useful -= n
+                  total += length
+              require(total == count*bs and not f.read(1), "Sparse length mismatch")
+              require(raw_hash.hexdigest() == report["image_sha256"], "Sparse image differs from verified root")
+          with image.open("rb") as f:
+              digest = hashlib.file_digest(f, "sha256").hexdigest()
+          (out/"SHA256SUMS").write_text(f"{digest}  {image.name}\n")
+          metadata = dict(device="sheng", target="unixnu", partition_gib=64, macos_build="26C5035r",
+                          sha256=digest, bytes=image.stat().st_size, windows=windows, tables=tables,
+                          root_sha256=report["image_sha256"], hardware_tested=False)
+          (out/"root-info.json").write_text(json.dumps(metadata, indent=2)+"\n")
+          print(digest, image.name)
+          PY
+
+      - name: Encrypt for local use
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          export COPYFILE_DISABLE=1
+          tar -C artifact -cf - . | age -r "$RECIPIENT" -o sheng-root.tar.age
+          shasum -a 256 sheng-root.tar.age
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sheng-root-encrypted
+          path: sheng-root.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
